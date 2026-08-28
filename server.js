@@ -9,18 +9,24 @@ import { customAlphabet } from "nanoid";
 dotenv.config();
 
 const nanoid = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 5);
+const CLIENT_URL = process.env.CLIENT_URL;
+if (!CLIENT_URL) {
+  console.warn(
+    "WARNING: CLIENT_URL is not set. CORS will reject all browser origins " +
+    "until you set CLIENT_URL in your environment (e.g. your Vercel URL)."
+  );
+}
 
 const app = express();
-app.use(cors({ origin: process.env.CLIENT_URL || "*" }));
+app.use(cors({ origin: CLIENT_URL || false }));
 app.use(express.json());
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: process.env.CLIENT_URL || "*", methods: ["GET", "POST"] }
+  cors: { origin: CLIENT_URL || false, methods: ["GET", "POST"] }
 });
 
-// DB is optional for now (leaderboard/tournament are on hold, so nothing
-// actually needs to persist yet) but we keep the connection so it's ready.
+// DB is optional for now — nothing in this build needs to persist yet.
 if (process.env.MONGO_URI) {
   mongoose
     .connect(process.env.MONGO_URI)
@@ -32,14 +38,8 @@ if (process.env.MONGO_URI) {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
-// ---------- Config ----------
-// A large, categorized pool instead of a tiny fixed list — combined with the
-// shuffle-bag system below (draw without replacement, reshuffle only once
-// the whole pool is exhausted) this means a room can play for a very long
-// time before any word repeats, which is what "unlimited words" means in
-// practice for a game like this.
+// ---------- Word pool (shuffle-bag, no repeats until exhausted) ----------
 const WORD_BANK = [
-  // objects
   "guitar", "umbrella", "pyramid", "lighthouse", "pretzel", "skateboard", "backpack",
   "windmill", "submarine", "hammock", "telescope", "campfire", "anchor", "candle",
   "compass", "ladder", "kettle", "lantern", "mirror", "scissors", "typewriter",
@@ -52,7 +52,6 @@ const WORD_BANK = [
   "flag", "gate", "harness", "jar", "key", "lamp", "map", "mask", "net",
   "oar", "pipe", "pot", "quill", "rope", "sail", "scroll", "spear", "staff",
   "throne", "torch", "vault", "wand", "well",
-  // nature
   "volcano", "waterfall", "glacier", "tornado", "cactus", "jellyfish", "octopus",
   "dragon", "unicorn", "penguin", "coral reef", "avalanche", "canyon", "comet",
   "desert island", "eclipse", "geyser", "iceberg", "lightning", "meteor",
@@ -60,23 +59,19 @@ const WORD_BANK = [
   "starfish", "swamp", "thunderstorm", "tidal wave", "whirlpool", "beehive",
   "spiderweb", "cocoon", "driftwood", "fossil", "moss", "nest", "quarry",
   "reef", "tide pool",
-  // food
   "sushi", "burrito", "pancake", "popcorn", "spaghetti", "watermelon", "cupcake",
   "sandwich", "ice cream cone", "birthday cake", "donut", "taco", "pizza",
   "waffle", "lollipop", "honeycomb", "gingerbread man", "hot dog", "noodles",
   "dumpling", "cheese wheel", "corn on the cob", "pumpkin pie", "milkshake",
-  // actions & concepts
   "sleepwalking", "juggling", "time travel", "gravity", "camouflage", "echo",
   "shadow puppet", "tug of war", "hide and seek", "quicksand trap", "levitation",
   "hibernation", "eavesdropping", "recycling", "teleportation", "invisibility",
   "hypnosis", "déjà vu", "stage fright", "writer's block", "sleep paralysis",
-  // places & scenes
   "haunted house", "space station", "pirate ship", "ancient ruins", "night market",
   "abandoned mine", "secret passage", "treehouse", "greenhouse", "observatory",
   "windmill farm", "underground bunker", "floating market", "ghost town",
   "clock tower", "hall of mirrors", "hidden waterfall", "desert caravan",
   "mountain monastery", "sunken ship",
-  // characters/creatures (fictional, generic)
   "wizard", "vampire", "mermaid", "ninja", "pirate", "astronaut", "detective",
   "knight", "ghost", "robot", "genie", "yeti", "gnome", "centaur", "sphinx",
   "werewolf", "mummy", "cyclops", "scarecrow", "puppeteer"
@@ -85,6 +80,12 @@ const WORD_BANK = [
 const ROUND_SECONDS = 80;
 const TIEBREAK_SECONDS = 25;
 const VALID_THEMES = ["blackboard", "whiteboard", "neon", "graphpaper"];
+const VALID_AVATARS = ["detective", "wizard", "ghost", "jester", "knight", "astronaut"];
+const MAX_PLAYERS_PER_ROOM = 10;
+const MAX_NAME_LENGTH = 18;
+const MAX_ROOM_NAME_LENGTH = 30;
+const MAX_GUESS_LENGTH = 80;
+const DISCONNECT_GRACE_MS = 12000; // how long a lobby ghost is kept before being purged
 
 function shuffled(arr) {
   const a = [...arr];
@@ -95,30 +96,22 @@ function shuffled(arr) {
   return a;
 }
 
-// Draws 3 words for the choice screen without repeating a word until the
-// whole pool has been used once. Bag lives on the room so each room gets
-// its own independent shuffle order.
 function drawWordChoices(room) {
-  if (!room.wordBag || room.wordBag.length < 3) {
-    room.wordBag = shuffled(WORD_BANK);
-  }
+  if (!room.wordBag || room.wordBag.length < 3) room.wordBag = shuffled(WORD_BANK);
   return room.wordBag.splice(0, 3);
 }
-
 function drawSingleWord(room) {
-  if (!room.wordBag || room.wordBag.length < 1) {
-    room.wordBag = shuffled(WORD_BANK);
-  }
+  if (!room.wordBag || room.wordBag.length < 1) room.wordBag = shuffled(WORD_BANK);
   return room.wordBag.splice(0, 1)[0];
+}
+
+function cleanName(raw) {
+  return (raw || "").toString().trim().slice(0, MAX_NAME_LENGTH);
 }
 
 const rooms = new Map(); // roomCode -> room object
 
 // ---------- Helpers ----------
-
-// Cheap similarity score for "closest miss" stat — counts matching characters
-// in order (longest common subsequence length), good enough to rank guesses
-// without pulling in a dependency.
 function similarity(a, b) {
   a = a.toLowerCase(); b = b.toLowerCase();
   const dp = Array(a.length + 1).fill(null).map(() => Array(b.length + 1).fill(0));
@@ -134,15 +127,18 @@ function findPlayerBySocket(room, socketId) {
   return room.players.find((p) => p.socketId === socketId);
 }
 
-function createRoom(hostClientId, theme) {
+function createRoom({ hostClientId, roomName, theme, password }) {
   const code = nanoid();
+  const cleanedRoomName = (roomName || "").toString().trim().slice(0, MAX_ROOM_NAME_LENGTH);
   const room = {
     code,
+    roomName: cleanedRoomName || `Riddle Room ${code}`,
     hostClientId,
+    password: (password || "").toString().trim() || null, // null = public, no password needed
     theme: VALID_THEMES.includes(theme) ? theme : "blackboard",
-    players: [], // { clientId, socketId, name, score, connected }
+    players: [], // { clientId, socketId, name, avatar, score, connected, disconnectedAt }
     strokes: [],
-    status: "lobby", // lobby | choosing | drawing | roundEnd | tiebreak | gameOver
+    status: "lobby",
     currentDrawerIndex: -1,
     currentRound: 0,
     totalRounds: 3,
@@ -151,12 +147,9 @@ function createRoom(hostClientId, theme) {
     timeLeft: ROUND_SECONDS,
     timer: null,
     chooseTimeout: null,
+    ghostSweepTimer: null,
     guessedCorrectly: new Set(),
-    stats: {
-      guessTimes: {},
-      drawerCorrectGuessesGenerated: {},
-      closestMiss: null
-    },
+    stats: { guessTimes: {}, drawerCorrectGuessesGenerated: {}, closestMiss: null },
     tiebreak: null
   };
   rooms.set(code, room);
@@ -166,10 +159,13 @@ function createRoom(hostClientId, theme) {
 function publicRoomState(room) {
   return {
     code: room.code,
+    roomName: room.roomName,
+    hasPassword: !!room.password,
     theme: room.theme,
     status: room.status,
+    hostClientId: room.hostClientId,
     players: room.players.map((p) => ({
-      clientId: p.clientId, name: p.name, score: p.score, connected: p.connected
+      clientId: p.clientId, name: p.name, avatar: p.avatar, score: p.score, connected: p.connected
     })),
     currentDrawerIndex: room.currentDrawerIndex,
     currentRound: room.currentRound,
@@ -177,14 +173,50 @@ function publicRoomState(room) {
     maskedWord: room.currentWord ? room.currentWord.replace(/[a-zA-Z]/g, "_ ") : "",
     timeLeft: room.timeLeft,
     strokes: room.strokes,
-    tiebreak: room.tiebreak
-      ? { drawerIndex: room.tiebreak.candidates[room.tiebreak.index] ?? null }
-      : null
+    tiebreak: room.tiebreak ? { drawerIndex: room.tiebreak.candidates[room.tiebreak.index] ?? null } : null
+  };
+}
+
+function publicRoomSummary(room) {
+  return {
+    code: room.code,
+    roomName: room.roomName,
+    theme: room.theme,
+    playerCount: room.players.filter((p) => p.connected).length,
+    maxPlayers: MAX_PLAYERS_PER_ROOM
   };
 }
 
 function broadcastState(room) {
   io.to(room.code).emit("room:state", publicRoomState(room));
+  broadcastRoomList();
+}
+
+function broadcastRoomList() {
+  const list = [...rooms.values()]
+    .filter((r) => r.status === "lobby" && !r.password && r.players.some((p) => p.connected))
+    .map(publicRoomSummary);
+  io.emit("room:list", list);
+}
+
+// A ghost is a player who disconnected while the room was still in the
+// lobby (i.e. before a match started) and hasn't reconnected within the
+// grace period. These are the entries that would otherwise sit in the
+// player list forever looking like a duplicate/stuck join.
+function scheduleGhostSweep(room) {
+  clearTimeout(room.ghostSweepTimer);
+  room.ghostSweepTimer = setTimeout(() => {
+    if (room.status !== "lobby") return;
+    const before = room.players.length;
+    room.players = room.players.filter((p) => p.connected || Date.now() - (p.disconnectedAt || 0) < DISCONNECT_GRACE_MS);
+    if (room.players.length !== before) broadcastState(room);
+    if (room.players.length === 0) {
+      clearInterval(room.timer);
+      clearTimeout(room.chooseTimeout);
+      rooms.delete(room.code);
+      broadcastRoomList();
+    }
+  }, DISCONNECT_GRACE_MS + 500);
 }
 
 function currentDrawerSocketId(room) {
@@ -346,26 +378,35 @@ function endGame(room, sortedPlayers, tiebreakWinnerClientId) {
     tiebreakWinner: tiebreakWinnerClientId
       ? room.players.find((p) => p.clientId === tiebreakWinnerClientId)?.name
       : null,
-    matchStats: {
-      fastestGuesser,
-      bestDrawer,
-      closestMiss: stats.closestMiss
-    }
+    matchStats: { fastestGuesser, bestDrawer, closestMiss: stats.closestMiss }
   });
 }
 
 // ---------- Socket handlers ----------
 io.on("connection", (socket) => {
-  socket.on("room:create", ({ clientId, name, theme }, cb) => {
-    if (!clientId || !name) return cb({ ok: false, error: "Missing name" });
-    const room = createRoom(clientId, theme);
-    room.players.push({ clientId, socketId: socket.id, name, score: 0, connected: true });
+  socket.on("room:list", (_, cb) => {
+    const list = [...rooms.values()]
+      .filter((r) => r.status === "lobby" && !r.password && r.players.some((p) => p.connected))
+      .map(publicRoomSummary);
+    if (cb) cb(list);
+  });
+
+  socket.on("room:create", ({ clientId, name, roomName, theme, password, avatar }, cb) => {
+    const cleanedName = cleanName(name);
+    if (!clientId || !cleanedName) return cb({ ok: false, error: "Enter a name first" });
+
+    const room = createRoom({ hostClientId: clientId, roomName, theme, password });
+    room.players.push({
+      clientId, socketId: socket.id, name: cleanedName,
+      avatar: VALID_AVATARS.includes(avatar) ? avatar : VALID_AVATARS[0],
+      score: 0, connected: true, disconnectedAt: null
+    });
     socket.join(room.code);
-    cb({ ok: true, roomCode: room.code });
+    cb({ ok: true, roomCode: room.code, state: publicRoomState(room) });
     broadcastState(room);
   });
 
-  socket.on("room:join", ({ clientId, roomCode, name }, cb) => {
+  socket.on("room:join", ({ clientId, roomCode, name, password, avatar }, cb) => {
     const room = rooms.get(roomCode);
     if (!room) return cb({ ok: false, error: "Room not found" });
 
@@ -373,19 +414,33 @@ io.on("connection", (socket) => {
     if (existing) {
       existing.socketId = socket.id;
       existing.connected = true;
+      existing.disconnectedAt = null;
       socket.join(room.code);
-      cb({ ok: true, roomCode: room.code, rejoined: true });
+      cb({ ok: true, roomCode: room.code, rejoined: true, state: publicRoomState(room) });
       io.to(room.code).emit("chat:system", `${existing.name} reconnected`);
       broadcastState(room);
       return;
     }
 
     if (room.status !== "lobby") return cb({ ok: false, error: "Game already in progress" });
+    if (room.players.filter((p) => p.connected).length >= MAX_PLAYERS_PER_ROOM) {
+      return cb({ ok: false, error: "Room is full" });
+    }
+    if (room.password && room.password !== (password || "").toString().trim()) {
+      return cb({ ok: false, error: "Wrong password" });
+    }
 
-    room.players.push({ clientId, socketId: socket.id, name, score: 0, connected: true });
+    const cleanedName = cleanName(name);
+    if (!cleanedName) return cb({ ok: false, error: "Enter a name first" });
+
+    room.players.push({
+      clientId, socketId: socket.id, name: cleanedName,
+      avatar: VALID_AVATARS.includes(avatar) ? avatar : VALID_AVATARS[0],
+      score: 0, connected: true, disconnectedAt: null
+    });
     socket.join(room.code);
-    cb({ ok: true, roomCode: room.code });
-    io.to(room.code).emit("chat:system", `${name} joined the room`);
+    cb({ ok: true, roomCode: room.code, state: publicRoomState(room) });
+    io.to(room.code).emit("chat:system", `${cleanedName} joined the room`);
     broadcastState(room);
   });
 
@@ -394,7 +449,7 @@ io.on("connection", (socket) => {
     if (!room) return;
     const requester = findPlayerBySocket(room, socket.id);
     if (!requester || requester.clientId !== room.hostClientId) return;
-    if (room.players.length < 2) return;
+    if (room.players.filter((p) => p.connected).length < 2) return;
 
     room.currentRound = 0;
     room.currentDrawerIndex = -1;
@@ -446,7 +501,7 @@ io.on("connection", (socket) => {
     const drawer = room.players[room.currentDrawerIndex];
     const isDrawer = drawer.socketId === socket.id;
     const alreadyGuessed = room.guessedCorrectly.has(player.clientId);
-    const guessText = (text || "").trim();
+    const guessText = (text || "").toString().trim().slice(0, MAX_GUESS_LENGTH);
     if (!guessText) return;
 
     const isCorrect = !isDrawer && !alreadyGuessed && guessText.toLowerCase() === room.currentWord.toLowerCase();
@@ -472,7 +527,7 @@ io.on("connection", (socket) => {
       io.to(room.code).emit("chat:correct", { name: player.name });
       broadcastState(room);
 
-      const guessersCount = room.players.length - 1;
+      const guessersCount = room.players.filter((p) => p.connected).length - 1;
       if (room.guessedCorrectly.size >= guessersCount) endRound(room);
     } else {
       if (!isDrawer && room.status === "drawing" && room.currentWord) {
@@ -490,12 +545,32 @@ io.on("connection", (socket) => {
       const player = findPlayerBySocket(room, socket.id);
       if (player) {
         player.connected = false;
+        player.disconnectedAt = Date.now();
         io.to(room.code).emit("chat:system", `${player.name} disconnected`);
         broadcastState(room);
+        if (room.status === "lobby") scheduleGhostSweep(room);
       }
     }
   });
 });
+
+// ---------- Self-ping keep-alive ----------
+// Render's free tier spins the service down after ~15 minutes of no HTTP
+// traffic. Pinging our own /health endpoint periodically keeps it awake.
+// Only runs when we know our own public URL (set via RENDER_EXTERNAL_URL,
+// which Render provides automatically — no need to hardcode it).
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL;
+if (SELF_URL) {
+  const PING_INTERVAL_MS = 10 * 60 * 1000;
+  setInterval(() => {
+    fetch(`${SELF_URL}/health`).catch(() => {
+      // a failed self-ping isn't fatal, just means we might sleep this cycle
+    });
+  }, PING_INTERVAL_MS);
+  console.log(`Self-ping keep-alive enabled for ${SELF_URL}`);
+} else {
+  console.log("SELF_URL/RENDER_EXTERNAL_URL not set — self-ping keep-alive disabled.");
+}
 
 const PORT = process.env.PORT || 4000;
 server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
