@@ -9,6 +9,12 @@ import { customAlphabet } from "nanoid";
 dotenv.config();
 
 const nanoid = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 5);
+
+// ---------- Required config (no silent fallbacks) ----------
+// A missing CLIENT_URL used to fall back to "*" (accept any origin). That's
+// an easy way to end up with a backend that quietly accepts connections
+// from anywhere, or a frontend that can't tell it's misconfigured. Fail
+// loudly instead so a bad deploy is obvious in the logs immediately.
 const CLIENT_URL = process.env.CLIENT_URL;
 if (!CLIENT_URL) {
   console.warn(
@@ -78,9 +84,10 @@ const WORD_BANK = [
 ];
 
 const ROUND_SECONDS = 80;
+const CHOOSE_SECONDS = 10;
 const TIEBREAK_SECONDS = 25;
 const VALID_THEMES = ["blackboard", "whiteboard", "neon", "graphpaper"];
-const VALID_AVATARS = ["detective", "wizard", "ghost", "jester", "knight", "astronaut"];
+const VALID_AVATARS = ["riya", "kabir", "zoya", "arjun", "mira", "dev"];
 const MAX_PLAYERS_PER_ROOM = 10;
 const MAX_NAME_LENGTH = 18;
 const MAX_ROOM_NAME_LENGTH = 30;
@@ -239,20 +246,26 @@ function startTurn(room) {
   room.status = "choosing";
   room.wordChoices = drawWordChoices(room);
   room.currentWord = "";
+  room.timeLeft = CHOOSE_SECONDS;
 
   const drawer = room.players[room.currentDrawerIndex];
   broadcastState(room);
   if (drawer.socketId) io.to(drawer.socketId).emit("word:choices", room.wordChoices);
   io.to(room.code).emit("chat:system", `${drawer.name} is choosing a word...`);
 
-  clearTimeout(room.chooseTimeout);
-  room.chooseTimeout = setTimeout(() => {
-    if (room.status === "choosing") chooseWord(room, room.wordChoices[0]);
-  }, 10000);
+  clearInterval(room.timer);
+  room.timer = setInterval(() => {
+    room.timeLeft--;
+    io.to(room.code).emit("timer:tick", room.timeLeft);
+    if (room.timeLeft <= 0) {
+      clearInterval(room.timer);
+      if (room.status === "choosing") chooseWord(room, room.wordChoices[0]);
+    }
+  }, 1000);
 }
 
 function chooseWord(room, word) {
-  clearTimeout(room.chooseTimeout);
+  clearInterval(room.timer);
   room.currentWord = word;
   room.status = "drawing";
   room.timeLeft = ROUND_SECONDS;
